@@ -76,7 +76,11 @@ export function createTransport(api, credentials, log = () => {}) {
     } catch (error) {
       request.resume();
       if (error instanceof Refusal) {
-        send(response, error.status, { error: { code: error.code, message: error.message } });
+        const body = { code: error.code, message: error.message };
+        if (error.details !== undefined) {
+          body.details = error.details;
+        }
+        send(response, error.status, { error: body });
       } else {
         log(error);
         send(response, 500, { error: { code: 'gateway_problem', message: '网关无法完成验证' } });

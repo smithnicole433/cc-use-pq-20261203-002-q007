@@ -1,10 +1,17 @@
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { connect } from '../ledger/database.js';
-import { listHolding, releasedMaterials, verifyLedger, watermarkAudit } from '../ledger/inspection.js';
+import { explainItem, listHolding, releasedMaterials, verifyLedger, watermarkAudit } from '../ledger/inspection.js';
 import { createSeal, verifyReceipt } from '../ledger/receipt.js';
+import {
+  policyOverview,
+  policyView,
+  registerNotice,
+  registerPromise,
+  registerRuleVersion
+} from '../ledger/policy.js';
 import { buildTrust } from '../trust/registry.js';
-import { demand, parseJson, safeNum, shape, text } from '../wire/value.js';
+import { demand, label, parseJson, safeNum, shape, text } from '../wire/value.js';
 import { readReceipt, receive, reviewHeld } from './ingress.js';
 
 function readLocal(path, max) {
@@ -41,13 +48,20 @@ export function loadConfig(path) {
   };
 }
 
+function atMsOf(now) {
+  return Date.parse(now());
+}
+
 export function openGateway(settings, now = () => new Date().toISOString()) {
   const trust = buildTrust(settings.trust);
-  const db = connect(settings.database, trust.fingerprint);
+  const db = connect(settings.database, trust);
   let cachedSeal;
   function seal() {
     cachedSeal ??= createSeal(settings.signingMaterial(), trust.seal, trust.localStation);
     return cachedSeal;
+  }
+  function routeKey(source, streamId) {
+    return trust.route(label(source, '来源站'), label(streamId, '传输流')).key;
   }
   return {
     assertReady() {
@@ -66,7 +80,7 @@ export function openGateway(settings, now = () => new Date().toISOString()) {
       return reviewHeld(db, trust, seal(), from, streamId, details, now());
     },
     holdings(from, streamId, filters = {}) {
-      return listHolding(db, trust, from, streamId, filters);
+      return listHolding(db, trust, from, streamId, filters, atMsOf(now));
     },
     export(from, streamId, filters = {}) {
       return releasedMaterials(db, trust, from, streamId, filters);
@@ -76,6 +90,27 @@ export function openGateway(settings, now = () => new Date().toISOString()) {
     },
     auditStream(from, streamId, filters = {}) {
       return watermarkAudit(db, trust, from, streamId, filters);
+    },
+    announce(from, streamId, input) {
+      return registerNotice(db, seal(), routeKey(from, streamId), input, now());
+    },
+    registerRule(from, streamId, input) {
+      return registerRuleVersion(db, seal(), routeKey(from, streamId), input, now());
+    },
+    promise(from, streamId, input) {
+      return registerPromise(db, seal(), routeKey(from, streamId), input, now());
+    },
+    policy(from, streamId) {
+      const atMs = atMsOf(now);
+      return db.read(() => {
+        if (from === undefined) {
+          return policyOverview(db, trust, atMs);
+        }
+        return policyView(db, routeKey(from, streamId), atMs);
+      });
+    },
+    explain(from, streamId, id) {
+      return explainItem(db, trust, from, streamId, id, atMsOf(now));
     },
     verifySignature(proof) {
       return verifyReceipt(proof, trust.seal);

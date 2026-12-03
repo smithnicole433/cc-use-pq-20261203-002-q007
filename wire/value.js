@@ -1,16 +1,19 @@
 import { createHash } from 'node:crypto';
 
 export class Refusal extends Error {
-  constructor(code, status, message) {
+  constructor(code, status, message, details) {
     super(message);
     this.code = code;
     this.status = status;
+    if (details !== undefined) {
+      this.details = details;
+    }
   }
 }
 
-export function demand(condition, code, message, status = 400) {
+export function demand(condition, code, message, status = 400, details) {
   if (!condition) {
-    throw new Refusal(code, status, message);
+    throw new Refusal(code, status, message, details);
   }
 }
 

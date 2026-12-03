@@ -11,6 +11,11 @@ const instructions = {
     'holdings 配置文件 来源站 传输流 [起始序号] [页大小]',
     'review 配置文件 来源站 传输流 处置文件',
     'export 配置文件 来源站 传输流 [起始回执号] [页大小]',
+    'explain 配置文件 来源站 传输流 材料编号',
+    'announce 配置文件 来源站 传输流 公告文件（别名 notice）',
+    'activate 配置文件 来源站 传输流 规则文件（别名 rule）：登记并生效一版路由准入规则',
+    'promise 配置文件 来源站 传输流 承诺文件（别名 commitment/commit）：个别签发件的限时接收承诺',
+    'policy 配置文件 [来源站 传输流]（别名 rules）：查看规则版本、公告与承诺',
     'audit 配置文件 [起始回执号] [页大小]',
     'audit-stream 配置文件 来源站 传输流 [起始序号] [页大小]'
   ]
@@ -37,15 +42,27 @@ function parseNumber(raw, field, min) {
   return safeNum(value, field, min);
 }
 
-function reviewFile(file) {
-  demand(file && statSync(file).isFile() && statSync(file).size <= 8192,
-    'review_input', '需要可读的处置 JSON 文件');
+function jsonFile(file, max = 16_384, label = '处置 JSON 文件') {
+  demand(file && statSync(file).isFile() && statSync(file).size <= max,
+    'review_input', `需要可读的${label}`);
   return parseJson(readFileSync(file));
+}
+
+function reviewFile(file) {
+  return jsonFile(file, 8192, '处置 JSON 文件');
 }
 
 function runAction(api, action, args) {
   if (action === 'audit') {
     return api.audit(filters(args));
+  }
+  if (action === 'policy' || action === 'rules') {
+    if (args.length === 0) {
+      return api.policy();
+    }
+    const [source, route] = args;
+    demand(source && route && args.length <= 2, 'arguments', '需要指定来源站和传输流，或不带参数查看总览');
+    return api.policy(source, route);
   }
   const [source, route, ...rest] = args;
   demand(source && route, 'arguments', '需要指定来源站和传输流');
@@ -56,9 +73,25 @@ function runAction(api, action, args) {
       return api.export(source, route, filters(rest));
     case 'audit-stream':
       return api.auditStream(source, route, filters(rest));
+    case 'explain':
+      demand(rest.length === 1, 'arguments', '需要指定一个材料编号');
+      return api.explain(source, route, rest[0]);
     case 'review':
       demand(rest.length === 1, 'arguments', '需要指定一个处置文件');
       return api.review(source, route, reviewFile(rest[0]));
+    case 'announce':
+    case 'notice':
+      demand(rest.length === 1, 'arguments', '需要指定一个公告文件');
+      return api.announce(source, route, jsonFile(rest[0], 16_384, '公告 JSON 文件'));
+    case 'activate':
+    case 'rule':
+      demand(rest.length === 1, 'arguments', '需要指定一个规则文件');
+      return api.registerRule(source, route, jsonFile(rest[0], 16_384, '规则 JSON 文件'));
+    case 'promise':
+    case 'commitment':
+    case 'commit':
+      demand(rest.length === 1, 'arguments', '需要指定一个承诺文件');
+      return api.promise(source, route, jsonFile(rest[0], 16_384, '承诺 JSON 文件'));
     default:
       demand(false, 'arguments', '未知命令');
   }
@@ -120,6 +153,10 @@ async function main() {
 }
 
 main().catch(error => {
-  console.error(JSON.stringify({ error: { code: error.code ?? 'invalid_operation', message: error.message } }));
+  const payload = { code: error.code ?? 'invalid_operation', message: error.message };
+  if (error.details !== undefined) {
+    payload.details = error.details;
+  }
+  console.error(JSON.stringify({ error: payload }));
   process.exitCode = 1;
 });

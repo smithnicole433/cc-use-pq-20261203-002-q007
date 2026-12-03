@@ -2,7 +2,8 @@ import { ZERO } from '../wire/envelope.js';
 import { canonical, demand, label, safeNum, sha, shape } from '../wire/value.js';
 import { auditReceiptProjection, dispositionFor, receiptAt, receiptPage, verifyReceipt } from './receipt.js';
 import { authenticateRetained, verifyFreeze } from './provenance.js';
-import { buffered, getAt, getId, pageReleased, stream } from './state.js';
+import { buffered, getAt, getId, getPacketBody, pageReleased, stream } from './state.js';
+import { evaluatePolicy, policyView } from './policy.js';
 
 function filterPage(raw, afterLabel = '游标', defaultLimit = 25) {
   shape(raw, [], ['after', 'limit']);
@@ -22,17 +23,44 @@ function present(item) {
     firstSeen: item.firstSeen,
     mediaType: item.claims.mediaType,
     handling: item.claims.handling,
-    payloadDigest: item.claims.payloadDigest
+    payloadDigest: item.claims.payloadDigest,
+    ruleVersion: item.ruleVersion,
+    ruleRef: item.ruleRef,
+    ruleDigest: item.ruleDigest,
+    recordedPolicy: item.policy
   };
 }
 
-export function listHolding(db, trust, from, streamId, filters) {
+export function listHolding(db, trust, from, streamId, filters, atMs) {
   const { after, limit } = filterPage(filters);
   const route = trust.route(label(from, '来源站'), label(streamId, '传输流')).key;
   return db.read(() => {
     const data = buffered(db, route, after, limit + 1);
-    const items = data.slice(0, limit).map(present);
+    const items = data.slice(0, limit).map(item => {
+      const body = getPacketBody(db, route, item.id);
+      const policy = evaluatePolicy(db, route, item.claims, item.digest, body, atMs);
+      return { ...present(item), policy };
+    });
     return { stream: stream(db, route), items, next: data.length > limit ? items.at(-1).sequence : null };
+  });
+}
+
+export function explainItem(db, trust, from, streamId, itemId, atMs) {
+  const route = trust.route(label(from, '来源站'), label(streamId, '传输流')).key;
+  const id = label(itemId, '材料编号');
+  return db.read(() => {
+    const item = getId(db, route, id);
+    demand(item, 'material_absent', '未找到该传输流上的材料记录', 404);
+    const latest = dispositionFor(db, route, id);
+    const body = getPacketBody(db, route, id);
+    const currentPolicy = evaluatePolicy(db, route, item.claims, item.digest, body, atMs);
+    return {
+      route,
+      item: present(item),
+      latestReceipt: latest ?? null,
+      currentPolicy,
+      policy: policyView(db, route, atMs)
+    };
   });
 }
 
@@ -62,6 +90,14 @@ export function releasedMaterials(db, trust, from, streamId, filters) {
       demand(proof?.statement.kind === 'released' && ownReceipt(proof, item, trust.localStation)
         && verifyReceipt(proof, trust.seal) && linked(db, proof),
       'export_integrity', '导出材料或放行凭据的完整性校验失败', 409);
+      if (item.ruleDigest) {
+        const ruleRow = db.one('SELECT digest, version FROM policy_versions WHERE route=? AND version=?',
+          route, item.ruleVersion);
+        demand(ruleRow?.digest === item.ruleDigest, 'rule_binding',
+          '放行时记录的规则版本与登记表不一致', 409);
+        demand(proof.statement.detail?.policy?.rule?.digest === item.ruleDigest, 'rule_binding',
+          '放行回执未绑定当时规则版本', 409);
+      }
       return { ...present(item), content: verified.bytes.toString('base64'), receipt: proof };
     });
     return { items, next: rows.length > limit ? items.at(-1).receipt.index : null };

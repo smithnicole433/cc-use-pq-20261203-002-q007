@@ -52,7 +52,7 @@ export function holds(envelope, localRoute) {
   return reasons;
 }
 
-function matchesMedia(type, bytes) {
+export function matchesMedia(type, bytes) {
   if (type === 'image/png') {
     return bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
   }

@@ -1,5 +1,62 @@
 import { DatabaseSync } from 'node:sqlite';
-import { demand, Refusal } from '../wire/value.js';
+import { canonical, demand, Refusal, sha } from '../wire/value.js';
+
+const POLICY_TABLES = `
+CREATE TABLE policy_versions (
+  route TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  rule_ref TEXT NOT NULL UNIQUE,
+  media_types_json TEXT NOT NULL,
+  effective_at INTEGER NOT NULL,
+  registered_at INTEGER NOT NULL,
+  origin TEXT NOT NULL CHECK (origin IN ('baseline','registered')),
+  notice_id TEXT,
+  operator TEXT,
+  reason TEXT,
+  digest TEXT NOT NULL,
+  PRIMARY KEY (route, version)
+) STRICT;
+
+CREATE TABLE policy_notices (
+  notice_id TEXT PRIMARY KEY,
+  route TEXT NOT NULL,
+  withdraw_media_json TEXT NOT NULL,
+  effective_at INTEGER NOT NULL,
+  registered_at INTEGER NOT NULL,
+  operator TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  credential_idx INTEGER NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE acceptance_promises (
+  promise_id TEXT PRIMARY KEY,
+  route TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  message_digest TEXT NOT NULL,
+  media_type TEXT NOT NULL,
+  valid_from INTEGER NOT NULL,
+  valid_until INTEGER NOT NULL,
+  registered_at INTEGER NOT NULL,
+  used_at INTEGER,
+  operator TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  credential_idx INTEGER NOT NULL UNIQUE,
+  UNIQUE (route, item_id, message_digest)
+) STRICT;
+
+CREATE TABLE policy_credentials (
+  idx INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('rule','notice','promise')),
+  ref_id TEXT NOT NULL,
+  route TEXT NOT NULL,
+  at TEXT NOT NULL,
+  previous TEXT NOT NULL,
+  digest TEXT NOT NULL UNIQUE,
+  body_json TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  seal TEXT NOT NULL
+) STRICT;
+`;
 
 const SCHEMA = `
 CREATE TABLE bindings (
@@ -30,6 +87,10 @@ CREATE TABLE packets (
   body BLOB NOT NULL,
   holds_json TEXT NOT NULL,
   release_order INTEGER,
+  rule_version INTEGER,
+  rule_ref TEXT,
+  rule_digest TEXT,
+  policy_json TEXT,
   PRIMARY KEY (route, seq),
   UNIQUE (route, id),
   UNIQUE (release_order)
@@ -50,19 +111,53 @@ CREATE TABLE signed_receipts (
   seal TEXT NOT NULL
 ) STRICT;
 CREATE INDEX receipts_by_packet ON signed_receipts(route, id, idx);
+
+${POLICY_TABLES}
 `;
 
-export function connect(file, fingerprint) {
+const MIGRATE_V1_TO_V2 = `
+${POLICY_TABLES}
+ALTER TABLE packets ADD COLUMN rule_version INTEGER;
+ALTER TABLE packets ADD COLUMN rule_ref TEXT;
+ALTER TABLE packets ADD COLUMN rule_digest TEXT;
+ALTER TABLE packets ADD COLUMN policy_json TEXT;
+`;
+
+function seedBaselineRules(sqlite, trust) {
+  const now = Date.now();
+  const insert = sqlite.prepare(`INSERT OR IGNORE INTO policy_versions
+    (route, version, rule_ref, media_types_json, effective_at, registered_at, origin, notice_id, operator, reason, digest)
+    VALUES (?, 1, ?, ?, 0, ?, 'baseline', NULL, 'trust-config', ?, ?)`);
+  for (const line of trust.routes()) {
+    const ruleRef = `${line.key}#v1`;
+    const content = { route: line.key, version: 1, mediaTypes: [...line.mediaTypes].sort(), effectiveAt: '1970-01-01T00:00:00.000Z' };
+    const digest = sha(canonical(content));
+    insert.run(line.key, ruleRef, JSON.stringify(content.mediaTypes), now,
+      '首次绑定的信任目录路由允许列表（基线规则 v1）', digest);
+  }
+}
+
+export function connect(file, trust) {
+  const fingerprint = typeof trust === 'string' ? trust : trust.fingerprint;
   const sqlite = new DatabaseSync(file);
   try {
     sqlite.exec('PRAGMA busy_timeout=4000; PRAGMA foreign_keys=ON;');
     sqlite.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; BEGIN IMMEDIATE;');
     const version = sqlite.prepare('PRAGMA user_version').get().user_version;
-    demand(version === 0 || version === 1, 'unsupported_store', '不支持的传输库版本', 500);
+    demand(version === 0 || version === 1 || version === 2, 'unsupported_store', '不支持的传输库版本', 500);
     if (version === 0) {
       sqlite.exec(SCHEMA);
       sqlite.prepare('INSERT INTO bindings(id,fingerprint) VALUES(1,?)').run(fingerprint);
-      sqlite.exec('PRAGMA user_version=1');
+      sqlite.exec('PRAGMA user_version=2');
+      if (typeof trust !== 'string') {
+        seedBaselineRules(sqlite, trust);
+      }
+    } else if (version === 1) {
+      sqlite.exec(MIGRATE_V1_TO_V2);
+      sqlite.exec('PRAGMA user_version=2');
+      if (typeof trust !== 'string') {
+        seedBaselineRules(sqlite, trust);
+      }
     }
     const binding = sqlite.prepare('SELECT fingerprint FROM bindings WHERE id=1').get();
     demand(binding?.fingerprint === fingerprint, 'trust_binding_changed',

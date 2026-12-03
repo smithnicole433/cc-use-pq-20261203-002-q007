@@ -34,11 +34,15 @@ function unpack(row) {
     pin: row.pin,
     firstSeen: row.first_seen,
     holds: JSON.parse(row.holds_json),
-    releasedAtIndex: row.release_order
+    releasedAtIndex: row.release_order,
+    ruleVersion: row.rule_version ?? null,
+    ruleRef: row.rule_ref ?? null,
+    ruleDigest: row.rule_digest ?? null,
+    policy: row.policy_json ? JSON.parse(row.policy_json) : null
   };
 }
 
-const fields = 'route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,holds_json,release_order';
+const fields = 'route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,holds_json,release_order,rule_version,rule_ref,rule_digest,policy_json';
 
 export function getAt(db, route, sequence) {
   return unpack(db.one(`SELECT ${fields} FROM packets WHERE route=? AND seq=?`, route, sequence));
@@ -48,18 +52,38 @@ export function getId(db, route, id) {
   return unpack(db.one(`SELECT ${fields} FROM packets WHERE route=? AND id=?`, route, id));
 }
 
+export function getPacketBody(db, route, id) {
+  const row = db.one('SELECT body FROM packets WHERE route=? AND id=?', route, id);
+  demand(row?.body, 'material_body_absent', '已留存材料缺少正文', 409);
+  return Buffer.from(row.body);
+}
+
 export function buffered(db, route, after, limit) {
   return db.all(`SELECT ${fields} FROM packets WHERE route=? AND seq>? AND state IN ('buffered','held')
     ORDER BY seq LIMIT ?`, route, after, limit).map(unpack);
 }
 
-export function appendPacket(db, route, envelope, at, pin, reasons) {
+export function appendPacket(db, route, envelope, at, pin, evaluation) {
   const { claims } = envelope;
-  db.run(`INSERT INTO packets (route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,body,holds_json)
-    VALUES (?,?,?,?,?,'buffered',?,?,?,?,?,?)`,
+  db.run(`INSERT INTO packets
+    (route,id,seq,digest,prior,state,claim_json,signature,pin,first_seen,body,holds_json,rule_version,rule_ref,rule_digest,policy_json)
+    VALUES (?,?,?,?,?,'buffered',?,?,?,?,?,?,?,?,?,?)`,
   route, claims.id, claims.seq, envelope.digest, claims.prior, JSON.stringify(claims), envelope.signature,
-  pin, at, envelope.bytes, JSON.stringify(reasons));
+  pin, at, envelope.bytes, JSON.stringify(evaluation.reasons),
+  evaluation.rule.version, evaluation.rule.ruleRef, evaluation.rule.digest, JSON.stringify(evaluation));
   return getAt(db, route, claims.seq);
+}
+
+export function updatePolicySnapshot(db, item, evaluation) {
+  const row = db.run(`UPDATE packets SET holds_json=?, rule_version=?, rule_ref=?, rule_digest=?, policy_json=?
+    WHERE route=? AND seq=?`,
+  JSON.stringify(evaluation.reasons), evaluation.rule.version, evaluation.rule.ruleRef,
+  evaluation.rule.digest, JSON.stringify(evaluation), item.route, item.sequence);
+  demand(row.changes === 1, 'stale_disposition', '材料策略快照已变化', 409);
+}
+
+export function markPromiseUsed(db, promiseId, atMs) {
+  db.run('UPDATE acceptance_promises SET used_at=? WHERE promise_id=? AND used_at IS NULL', atMs, promiseId);
 }
 
 export function setDisposition(db, item, state, ordering = null) {

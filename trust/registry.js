@@ -105,6 +105,11 @@ export function buildTrust(raw) {
     localStation,
     fingerprint,
     seal: { id: sealId, key: sealKey },
+    routes() {
+      return [...routes.values()]
+        .map(line => ({ ...line, mediaTypes: [...line.mediaTypes] }))
+        .sort((a, b) => a.key.localeCompare(b.key));
+    },
     route(from, stream) {
       const found = routes.get(nameFor(from, stream));
       demand(found, 'route_unknown', '传输流未登记', 403);

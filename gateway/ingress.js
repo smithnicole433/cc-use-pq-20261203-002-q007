@@ -1,7 +1,8 @@
-import { holds, packet } from '../wire/envelope.js';
-import { demand, hashText, instant, label, member, shape, text } from '../wire/value.js';
-import { advance, appendPacket, freeze, getAt, getId, setDisposition, stream } from '../ledger/state.js';
+import { packet } from '../wire/envelope.js';
+import { demand, hashText, instant, label, member, Refusal, shape, sha, text } from '../wire/value.js';
+import { advance, appendPacket, freeze, getAt, getId, getPacketBody, markPromiseUsed, setDisposition, stream, updatePolicySnapshot } from '../ledger/state.js';
 import { dispositionFor, lastFor, signReceipt } from '../ledger/receipt.js';
+import { evaluatePolicy } from '../ledger/policy.js';
 
 function authenticatedFact(item) {
   return { digest: item.digest, claim: item.claims, signature: item.signature, pin: item.pin };
@@ -13,8 +14,8 @@ function freezeAt(db, seal, item, kind, at, facts) {
   return signReceipt(db, seal, item, 'frozen', at, evidence);
 }
 
-function bufferedDisposition(db, seal, item, at) {
-  return signReceipt(db, seal, item, 'buffered', at, { firstSeen: item.firstSeen });
+function bufferedDisposition(db, seal, item, at, evaluation) {
+  return signReceipt(db, seal, item, 'buffered', at, { firstSeen: item.firstSeen, policy: evaluation });
 }
 
 function release(db, seal, current, item, at, detail) {
@@ -25,6 +26,7 @@ function release(db, seal, current, item, at, detail) {
 }
 
 export function drain(db, seal, route, at) {
+  const atMs = instant(at, '排空时间');
   let current = stream(db, route);
   while (current && !current.frozen) {
     const next = getAt(db, route, current.sequence + 1);
@@ -38,12 +40,19 @@ export function drain(db, seal, route, at) {
       });
       return;
     }
-    if (next.holds.length > 0) {
+    const body = getPacketBody(db, route, next.id);
+    const evaluation = evaluatePolicy(db, route, next.claims, next.digest, body, atMs);
+    updatePolicySnapshot(db, next, evaluation);
+    if (evaluation.reasons.length > 0) {
       setDisposition(db, next, 'held');
-      signReceipt(db, seal, next, 'held', at, { reasons: next.holds });
+      signReceipt(db, seal, next, 'held', at, { reasons: evaluation.reasons, policy: evaluation });
       return;
     }
-    release(db, seal, current, next, at, { source: 'policy', verifiedAt: next.firstSeen });
+    const detail = { source: 'policy', verifiedAt: next.firstSeen, policy: evaluation };
+    const proof = release(db, seal, current, next, at, detail);
+    if (evaluation.commitment) {
+      markPromiseUsed(db, evaluation.commitment.promiseId, atMs);
+    }
     current = stream(db, route);
   }
 }
@@ -68,12 +77,11 @@ function response(db, route, id, replayed = false) {
 }
 
 export function receive(db, trust, seal, pin, body, at) {
-  instant(at, '接收时间');
+  const atMs = instant(at, '接收时间');
   const peer = trust.fromCertificate(hashText(pin, 'TLS 指纹'));
   const envelope = packet(body);
   const route = trust.authenticate(peer, envelope);
-  const reasons = holds(envelope, route);
-  demand(!reasons.includes('payload_digest'), 'payload_integrity', '材料正文与其签发摘要不一致', 422);
+  demand(sha(envelope.bytes) === envelope.claims.payloadDigest, 'payload_integrity', '材料正文与其签发摘要不一致', 422);
   const { claims } = envelope;
   return db.write(() => {
     const exact = getId(db, route.key, claims.id);
@@ -95,9 +103,10 @@ export function receive(db, trust, seal, pin, body, at) {
     }
     demand(claims.seq > current.sequence && claims.seq <= current.sequence + route.maxAhead,
       'window_exceeded', '来件序号超出安全暂存窗口', 409);
-    const item = appendPacket(db, route.key, envelope, at, pin, reasons);
+    const evaluation = evaluatePolicy(db, route.key, claims, envelope.digest, envelope.bytes, atMs);
+    const item = appendPacket(db, route.key, envelope, at, pin, evaluation);
     if (item.sequence > current.sequence + 1) {
-      bufferedDisposition(db, seal, item, at);
+      bufferedDisposition(db, seal, item, at, evaluation);
     }
     drain(db, seal, route.key, at);
     return response(db, route.key, item.id);
@@ -115,9 +124,23 @@ export function readReceipt(db, trust, pin, streamId, itemId) {
   });
 }
 
+function policyStaleError(item, evaluation) {
+  const changed = evaluation.rule.version !== (item.ruleVersion ?? 1);
+  const code = changed ? 'review_policy_stale' : 'hard_hold';
+  const message = changed
+    ? `该处置依据的规则版本 ${item.ruleRef ?? `#v${item.ruleVersion ?? 1}`} 已被 ${evaluation.rule.ruleRef} 取代，本次提交在当前规则下不能成立`
+    : '协议或媒介校验拦截的来件不能放行';
+  return new Refusal(code, 409, message, {
+    route: item.route,
+    item: { id: item.id, sequence: item.sequence, recordedRule: item.ruleRef ?? null },
+    requestedDecision: 'release',
+    policy: evaluation
+  });
+}
+
 export function reviewHeld(db, trust, seal, source, streamId, raw, at) {
   const route = trust.route(label(source, '来源站'), label(streamId, '传输流')).key;
-  instant(at, '复核时间');
+  const atMs = instant(at, '复核时间');
   shape(raw, ['id', 'digest', 'decision', 'operator', 'reason']);
   const id = label(raw.id, '材料编号');
   const digest = hashText(raw.digest, '来件摘要');
@@ -135,12 +158,20 @@ export function reviewHeld(db, trust, seal, source, streamId, raw, at) {
     }
     demand(current && !current.frozen && item.state === 'held' && item.sequence === current.sequence + 1,
       'review_stale', '当前状态无法按本次复核提交', 409);
-    const detail = { decision, operator, reason, priorHold: item.holds };
+    const body = getPacketBody(db, route, id);
+    const evaluation = evaluatePolicy(db, route, item.claims, item.digest, body, atMs);
+    updatePolicySnapshot(db, item, evaluation);
+    const detail = { decision, operator, reason, priorHold: item.holds, policy: evaluation };
     let reviewed;
     if (decision === 'release') {
-      demand(item.holds.length === 1 && item.holds[0] === 'local_review',
-        'hard_hold', '协议或媒介校验拦截的来件不能放行', 409);
+      const hardReasons = evaluation.reasons.filter(code => code !== 'local_review');
+      if (hardReasons.length > 0) {
+        throw policyStaleError(item, evaluation);
+      }
       reviewed = release(db, seal, current, item, at, detail);
+      if (evaluation.commitment) {
+        markPromiseUsed(db, evaluation.commitment.promiseId, atMs);
+      }
     } else {
       reviewed = signReceipt(db, seal, item, 'denied', at, detail);
       setDisposition(db, item, 'denied');
